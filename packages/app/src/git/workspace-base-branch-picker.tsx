@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { GitBranch } from "lucide-react-native";
+import GitBranch from "lucide-react-native/icons/git-branch";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useFetchQuery } from "@/data/query";
 import { useTranslation } from "react-i18next";
@@ -14,13 +14,15 @@ import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-
 import { useSessionStore } from "@/stores/session-store";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { invalidateCheckoutGitQueriesForClient } from "./query-keys";
+import { workspaceBaseBranchLabel } from "./workspace-base-branch-label";
 
 interface Props {
   serverId: string;
   workspaceId?: string | null;
   cwd: string;
   baseRef: string;
-  isWorktree: boolean;
+  /** The checkout has origin, so a local base needs telling apart from origin's branch. */
+  hasRemote: boolean;
 }
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
@@ -36,7 +38,7 @@ export function WorkspaceBaseBranchPicker({
   workspaceId,
   cwd,
   baseRef,
-  isWorktree,
+  hasRemote,
 }: Props) {
   const { t } = useTranslation();
   const client = useHostRuntimeClient(serverId);
@@ -84,7 +86,7 @@ export function WorkspaceBaseBranchPicker({
   );
   const error = mutation.error ?? branches.error;
   const title = t("workspace.git.diff.baseBranch.title");
-  const label = refLabel(baseRef).replace(/^origin\//, "");
+  const label = workspaceBaseBranchLabel(baseRef, { hasRemote });
 
   const { reset, mutate, isPending } = mutation;
   const { refetch, isError } = branches;
@@ -135,7 +137,7 @@ export function WorkspaceBaseBranchPicker({
     [t, isPending, error, isError, handleRetry],
   );
 
-  if (!supported || !isWorktree || !workspaceId) return <Text style={styles.text}>{label}</Text>;
+  if (!supported || !workspaceId) return <Text style={styles.text}>{label}</Text>;
 
   return (
     <View ref={anchorRef} collapsable={false} style={styles.anchor}>
@@ -172,7 +174,9 @@ export function WorkspaceBaseBranchPicker({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  anchor: { flexShrink: 1, minWidth: 0 },
+  // The branch name truncates first so a short base like "main" stays readable; the cap lets
+  // a long base still truncate instead of overflowing the header.
+  anchor: { flexShrink: 0, minWidth: 0, maxWidth: "40%" },
   footer: { padding: theme.spacing[3], gap: theme.spacing[2] },
   text: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
   error: { color: theme.colors.destructive, fontSize: theme.fontSize.sm },
