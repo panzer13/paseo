@@ -18,6 +18,7 @@ import { createPluginSubscribe } from "./subscriptions";
 import { runPluginClientBundle } from "./evaluate";
 import { pluginExecutionApprovals } from "./execution-approval";
 import type { InstalledPlugin } from "./types";
+import { emptyPluginContributions } from "./empty-contributions";
 
 /** The parts of a catalog entry the registry reads. */
 type CatalogPlugin = Pick<
@@ -252,6 +253,7 @@ export class PluginRegistry {
       }
       const lifetime = new AbortController();
       installation = {
+        ...emptyPluginContributions(),
         lifetime,
         locale: this.dependencies.localeSource.getLocale(),
         i18n: new PluginTranslationRuntime(this.dependencies.localeSource),
@@ -273,27 +275,6 @@ export class PluginRegistry {
         requirements: entry.requirements,
         queryClient: new QueryClient(),
         cleanup: () => undefined,
-        surfaces: [],
-        settingsScreens: [],
-        sidebarViews: [],
-        sidebarItems: { header: [], footer: [] },
-        legacySidebarItems: [],
-        workspaceRowBadgeItems: [],
-        filePanels: [],
-        composerItems: [],
-        composerPillItems: [],
-        newWorkspaceItems: [],
-        workspacePanels: [],
-        actions: [],
-        keybindings: [],
-        commandCenterItems: [],
-        clientSlashCommands: [],
-        attachmentSources: [],
-        themes: [],
-        chatFooterItems: [],
-        timelineTransformers: [],
-        timelineRenderers: [],
-        notificationOpenHandlers: [],
       };
       const unsubscribeTranslations = installation.i18n.subscribe(() => this.publish());
       installation.lifetime.signal.addEventListener("abort", unsubscribeTranslations, {
@@ -382,11 +363,15 @@ export const pluginRegistry = new PluginRegistry({
     pluginExecutionApprovals.admitCode(serverId, pluginId, clientBundleHash) === "approved",
 });
 
-export function useInstalledPlugins(): InstalledPlugin[] {
+const NO_SUBSCRIBE = () => () => {};
+const EMPTY_INSTALLED_PLUGINS: InstalledPlugin[] = [];
+const GET_EMPTY_INSTALLED_PLUGINS = () => EMPTY_INSTALLED_PLUGINS;
+
+export function useInstalledPlugins(enabled = true): InstalledPlugin[] {
   return useSyncExternalStore(
-    pluginRegistry.subscribe,
-    pluginRegistry.getSnapshot,
-    pluginRegistry.getSnapshot,
+    enabled ? pluginRegistry.subscribe : NO_SUBSCRIBE,
+    enabled ? pluginRegistry.getSnapshot : GET_EMPTY_INSTALLED_PLUGINS,
+    enabled ? pluginRegistry.getSnapshot : GET_EMPTY_INSTALLED_PLUGINS,
   );
 }
 
