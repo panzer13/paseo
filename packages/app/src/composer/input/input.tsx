@@ -1,3 +1,4 @@
+import { useActionScope } from "@/actions";
 import {
   supportsConfigurableComposerSendKeys,
   useHardwareKeyboardPresent,
@@ -70,10 +71,11 @@ import { useVoiceOptional } from "@/contexts/voice-context";
 import { useToast } from "@/contexts/toast-context";
 import { resolveVoiceUnavailableMessage } from "@/utils/server-info-capabilities";
 import { collectImageFiles, filesToImageAttachments } from "@/utils/image-attachments-from-files";
+import { holdSavedAttachments } from "@/attachments/service";
 import { isRasterImageFile } from "@/attachments/file-types";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "@/composer/types";
-import { focusWithRetries } from "@/utils/web-focus";
+import { MessageInputAutoFocus } from "./auto-focus";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Shortcut } from "@/components/ui/shortcut";
 import {
@@ -104,6 +106,7 @@ import {
   type PromptLanguage,
   type PromptPaste,
   type PromptReplaceOptions,
+  type PromptReservedKey,
   type PromptSelection,
 } from "@/rich-text";
 import { composerLineHeight } from "@/composer/line-height";
@@ -118,6 +121,7 @@ import {
   applyDictationTranscript,
   computeCanStartDictation,
   resolveAlternateSendAction,
+  resolveComposerReservedKeys,
   resolveComposerSubmitBehavior,
   resolveComposerSurfacePresentation,
   resolveComposerSurfaceText,
@@ -219,6 +223,8 @@ export interface MessageInputProps {
   onSubmitLoadingPress?: () => void;
   /** Intercept key press events before default handling. Return true to prevent default. */
   onKeyPress?: (event: ComposerKeyPressEvent) => boolean;
+  /** Caller-owned keys to reserve synchronously before the editor handles them. */
+  reservedKeys?: readonly PromptReservedKey[];
   /** Reports selection updates from user input and programmatic replacements. */
   onSelectionChange?: (selection: { start: number; end: number }) => void;
   onFocusChange?: (focused: boolean) => void;
@@ -563,15 +569,13 @@ function useComposerPaste(args: ComposerPasteArgs): (paste: PromptPaste) => stri
       if (!isConnected || !onAddImages) return didPasteFiles ? null : paste.text;
 
       const generation = pasteGenerationRef.current;
-      void filesToImageAttachments(imageFiles)
-        .then((pastedAttachments) => {
-          if (generation !== pasteGenerationRef.current || pastedAttachments.length === 0) return;
-          onAddImages(pastedAttachments);
-          return;
-        })
-        .catch((error) => {
-          console.error("[MessageInput] Failed to process pasted images:", error);
-        });
+      void holdSavedAttachments(async () => {
+        const pastedAttachments = await filesToImageAttachments(imageFiles);
+        if (generation !== pasteGenerationRef.current || pastedAttachments.length === 0) return;
+        onAddImages(pastedAttachments);
+      }).catch((error) => {
+        console.error("[MessageInput] Failed to process pasted images:", error);
+      });
       // Content copied with both text and an image keeps both. Other files handed to the
       // composer consume the paste, so their text stays out of the draft.
       return didPasteFiles ? null : paste.text || null;
@@ -587,36 +591,6 @@ function useComposerPaste(args: ComposerPasteArgs): (paste: PromptPaste) => stri
       onPasteImages,
     ],
   );
-}
-
-function useAutoFocusOnWebEffect(
-  textInputRef: React.MutableRefObject<PromptEditorHandle | null>,
-  autoFocus: boolean,
-  autoFocusKey: string | undefined,
-): void {
-  useEffect(() => {
-    if (!isWeb || !autoFocus) return;
-    return focusWithRetries({
-      focus: () => textInputRef.current?.focus(),
-      isFocused: () => textInputRef.current?.isFocused() ?? false,
-      deferInitialAttempt: true,
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoFocus, autoFocusKey]);
-}
-
-function MessageInputAutoFocus({
-  enabled,
-  autoFocusKey,
-  textInputRef,
-}: {
-  enabled: boolean;
-  autoFocusKey: string | undefined;
-  textInputRef: React.MutableRefObject<PromptEditorHandle | null>;
-}) {
-  const { isPaneFocused } = useComposerKeyboardScope();
-  useAutoFocusOnWebEffect(textInputRef, enabled && isPaneFocused, autoFocusKey);
-  return null;
 }
 
 function MessageInputOverlay({
@@ -729,6 +703,7 @@ interface ComposerTextSurfaceProps {
   onBlur: () => void;
   editable: boolean;
   reserveEnter: boolean;
+  reservedKeys?: readonly PromptReservedKey[];
   onKeyPress: ((event: PromptKeyEvent) => void) | undefined;
   onSelectionChange: (selection: PromptSelection) => void;
   onPaste: (paste: PromptPaste) => string | null;
@@ -795,6 +770,7 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
         fullscreen={props.fullscreen}
         trailingInset={trailingInset}
         reserveEnter={props.reserveEnter}
+        reservedKeys={props.reservedKeys}
         onChangeText={props.onChangeText}
         onSelectionChange={props.onSelectionChange}
         onKeyPress={props.onKeyPress}
@@ -1114,6 +1090,17 @@ function isDictationCapturing(status: DictationStatus): boolean {
   return status.kind === "recording" || status.kind === "paused";
 }
 
+function isDictationProcessing(status: DictationStatus): boolean {
+  return status.kind === "uploading";
+}
+
+// Kept as a leaf component so MessageInput does not subscribe to ActionScope's
+// enclosing-scope context and re-render on composer scope mount/activation.
+function ActiveDictationScope(): null {
+  useActionScope("paseo.dictation", { active: true });
+  return null;
+}
+
 function computeIsDictationStartEnabled(
   isReadyForDictation: boolean | undefined,
   disabled: boolean,
@@ -1190,6 +1177,7 @@ interface ResolvedMessageInputProps {
   onQueue: ((payload: MessagePayload) => void) | undefined;
   onSubmitLoadingPress: (() => void) | undefined;
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
+  reservedKeys: readonly PromptReservedKey[] | undefined;
   onSelectionChangeCallback: ((selection: { start: number; end: number }) => void) | undefined;
   onFocusChange: ((focused: boolean) => void) | undefined;
   onHeightChange: ((height: number) => void) | undefined;
@@ -1243,6 +1231,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     onQueue: props.onQueue,
     onSubmitLoadingPress: props.onSubmitLoadingPress,
     onKeyPressCallback: props.onKeyPress,
+    reservedKeys: props.reservedKeys,
     onSelectionChangeCallback: props.onSelectionChange,
     onFocusChange: props.onFocusChange,
     onHeightChange: props.onHeightChange,
@@ -1329,6 +1318,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onQueue,
       onSubmitLoadingPress,
       onKeyPressCallback,
+      reservedKeys: callerReservedKeys,
       onSelectionChangeCallback,
       onFocusChange,
       onHeightChange,
@@ -1353,9 +1343,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     const discGlyphSize = TOOLBAR_DISC_GLYPH_SIZES[controlSizing];
     const toast = useToast();
     const voice = useVoiceOptional();
-    const voiceMuteToggleKeys = useShortcutKeys("paseo/message-input.voice-mute-toggle");
-    const dictationToggleKeys = useShortcutKeys("paseo/message-input.dictation-toggle");
-    const focusInputKeys = useShortcutKeys("paseo/message-input.focus");
+    const voiceMuteToggleKeys = useShortcutKeys("paseo.message-input.voice-mute-toggle");
+    const dictationToggleKeys = useShortcutKeys("paseo.message-input.dictation-toggle");
+    const focusInputKeys = useShortcutKeys("paseo.message-input.focus");
     const layoutDeferral = useLayoutCommitDeferral();
     const [isInputFocused, setSessionInputFocused] = useKeyedState(editingSession, false);
     useKeyboardFocusSurface("message-input", isInputFocused && isPaneFocused);
@@ -1528,7 +1518,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             ? { retry: retryDictation, discard: cancelDictation }
             : null,
           isDictationRecording: () => isDictating,
-          isDictationProcessing: () => dictationStatus.kind === "uploading",
+          isDictationProcessing: () => isDictationProcessing(dictationStatus),
           confirmDictationAndSend,
           cancelDictation,
           startDictation: startDictationIfAvailable,
@@ -1651,6 +1641,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       muteAudioWhileDictating,
     });
     const isDictating = isDictationCapturing(dictationStatus);
+    const isDictationConfirmActive = isDictating || isDictationProcessing(dictationStatus);
 
     const isRealtimeVoiceForCurrentAgent = computeIsRealtimeVoiceForAgent(
       voice,
@@ -1874,6 +1865,26 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       shouldSubmitOnEnter,
       sendShortcut,
       isWeb,
+    );
+    const reservedKeys = useMemo(
+      () =>
+        shouldHandleKeyPress
+          ? resolveComposerReservedKeys({
+              callerReservedKeys,
+              submitOnEnter: shouldSubmitOnEnter,
+              sendShortcut,
+              isAgentRunning,
+              onQueue,
+            })
+          : undefined,
+      [
+        callerReservedKeys,
+        isAgentRunning,
+        onQueue,
+        sendShortcut,
+        shouldHandleKeyPress,
+        shouldSubmitOnEnter,
+      ],
     );
 
     const handleDesktopKeyPress = useCallback(
@@ -2168,6 +2179,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
               !hasEmptyResult && !isDictating && !isRealtimeVoiceForCurrentAgent && !disabled
             }
             reserveEnter={composerSubmitBehavior === "submit"}
+            reservedKeys={reservedKeys}
             onKeyPress={shouldHandleKeyPress ? handleDesktopKeyPress : undefined}
             onSelectionChange={handleSelectionChange}
             onPaste={handlePaste}
@@ -2207,6 +2219,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         isRealtimeVoiceForCurrentAgent,
         disabled,
         composerSubmitBehavior,
+        reservedKeys,
         shouldHandleKeyPress,
         handleDesktopKeyPress,
         handleSelectionChange,
@@ -2371,6 +2384,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         onLayout={handleComposerLayout}
       >
         <DictationRecipient target={dictationTarget} onTranscript={handleDictationTranscript} />
+        {isDictationConfirmActive ? <ActiveDictationScope /> : null}
         <MessageInputAutoFocus
           enabled={autoFocus}
           autoFocusKey={autoFocusKey}
